@@ -1,12 +1,16 @@
 #include "HWGuardBehavior.h"
 
 #include "HWCharacter.h"
+#include "HWCampfire.h"
+#include "HWGuardNavigation.h"
 #include "HWGuard.h"
 #include "BehaviorTree/BehaviorTree.h"
 #include "BehaviorTree/BehaviorTreeComponent.h"
 #include "BehaviorTree/BlackboardComponent.h"
 #include "BehaviorTree/BlackboardData.h"
+#include "BehaviorTree/Blackboard/BlackboardKeyType_Bool.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType_Enum.h"
+#include "BehaviorTree/Blackboard/BlackboardKeyType_Float.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType_Object.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType_Vector.h"
 #include "BehaviorTree/Composites/BTComposite_Selector.h"
@@ -14,13 +18,63 @@
 #include "BehaviorTree/Tasks/BTTask_Wait.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
+#include "EngineUtils.h"
 #include "NavigationSystem.h"
 
-using namespace HWGuardKeys;
+namespace
+{
+	const AHWCampfire* FindSafeZone(const UWorld& World, const FVector& Location, bool bGuardClearance = false)
+	{
+		for (TActorIterator<AHWCampfire> Campfire(&World); Campfire; ++Campfire)
+		{
+			if (Campfire->IsLocationSafe(Location))
+			{
+				return *Campfire;
+			}
+			const FVector Offset = Location - Campfire->GetActorLocation();
+			const float Radius = Campfire->GetSafeZoneRadius();
+			if (bGuardClearance && Radius > 0.f && FMath::Abs(Offset.Z) <= Radius &&
+				Offset.SizeSquared2D() <= FMath::Square(Radius + UHWCampfireNavModifier::GuardClearance))
+			{
+				return *Campfire;
+			}
+		}
+
+		return nullptr;
+	}
+
+	bool IsEscapePathSafe(const FNavigationPath& Path, const TArray<const AHWCampfire*>& Campfires)
+	{
+		const TArray<FNavPathPoint>& Points = Path.GetPathPoints();
+		for (const AHWCampfire* Campfire : Campfires)
+		{
+			const FVector Center = Campfire->GetActorLocation();
+			const float Radius = Campfire->GetSafeZoneRadius();
+			const double RadiusSquared = FMath::Square(Radius);
+			for (int32 Index = 1; Index < Points.Num(); ++Index)
+			{
+				const FVector Start = Points[Index - 1].Location;
+				const FVector End = Points[Index].Location;
+				if (FMath::Min(Start.Z, End.Z) > Center.Z + Radius || FMath::Max(Start.Z, End.Z) < Center.Z - Radius ||
+					FVector::DistSquared2D(Start, Center) < RadiusSquared)
+				{
+					continue;
+				}
+
+				if (FMath::PointDistToSegmentSquared(FVector(Center.X, Center.Y, 0), FVector(Start.X, Start.Y, 0),
+					FVector(End.X, End.Y, 0)) < RadiusSquared)
+				{
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+}
 
 UHWGuardSenseService::UHWGuardSenseService()
 {
-	NodeName = TEXT("Observe player and sprint noise");
+	NodeName = TEXT("Observe player, sprint noise and light");
 	Interval = 0.15f;
 	RandomDeviation = 0.f;
 	bCallTickOnSearchStart = true;
@@ -32,50 +86,165 @@ void UHWGuardSenseService::TickNode(UBehaviorTreeComponent& OwnerComp, uint8* No
 	AAIController* Controller = OwnerComp.GetAIOwner();
 	UBlackboardComponent* Memory = OwnerComp.GetBlackboardComponent();
 	const AHWGuard* Guard = Controller ? Cast<AHWGuard>(Controller->GetPawn()) : nullptr;
-	if (!Guard || !Memory)
+	if (!Guard || Guard->IsDissolving() || !Memory)
 	{
 		return;
 	}
 
-	const APlayerController* PlayerController = Guard->GetWorld()->GetFirstPlayerController();
+	UWorld& World = *Guard->GetWorld();
+	const APlayerController* PlayerController = World.GetFirstPlayerController();
 	AHWCharacter* Player = PlayerController ? Cast<AHWCharacter>(PlayerController->GetPawn()) : nullptr;
-	const FVector Offset = Player ? Player->GetActorLocation() - Guard->GetActorLocation() : FVector::ZeroVector;
-	const bool bWasChasing = Memory->GetValueAsEnum(State) == static_cast<uint8>(EHWGuardState::Chase);
+	const FVector GuardLocation = Guard->GetActorLocation();
+	const bool bExposed = Guard->IsExposedToTorch();
+	const float Now = World.GetTimeSeconds();
+	if (bExposed)
+	{
+		Memory->SetValueAsFloat(HWGuardKeys::FleeUntil, Now + 0.7f);
+	}
+	const bool bShouldFlee = bExposed || FindSafeZone(World, GuardLocation, true) ||
+		Now < Memory->GetValueAsFloat(HWGuardKeys::FleeUntil);
+	Memory->SetValueAsBool(HWGuardKeys::TorchExposed, bExposed);
+
+	const FVector PlayerLocation = Player ? Player->GetActorLocation() : FVector::ZeroVector;
+	const FVector Offset = PlayerLocation - GuardLocation;
+	const bool bWasChasing = Memory->GetValueAsObject(HWGuardKeys::Target) != nullptr;
+	const bool bPlayerSafe = Player && FindSafeZone(World, PlayerLocation);
 	const bool bInSightCone = Offset.SizeSquared2D() < FMath::Square(200.f) ||
 		FVector::DotProduct(Guard->GetActorForwardVector(), Offset.GetSafeNormal2D()) >= 0.5f;
-	const bool bVisible = Player && Offset.SizeSquared() <= FMath::Square(Guard->SightRadius) &&
+	const bool bVisible = Player && !bPlayerSafe && Offset.SizeSquared() <= FMath::Square(Guard->SightRadius) &&
 		(bWasChasing || bInSightCone) && Controller->LineOfSightTo(Player);
 
+	EHWGuardState NormalState = EHWGuardState::Patrol;
 	if (bVisible)
 	{
-		Memory->SetValueAsVector(LastSeen, Player->GetActorLocation());
-		Memory->SetValueAsEnum(State, static_cast<uint8>(EHWGuardState::Chase));
-		Memory->SetValueAsObject(Target, Player);
-		Memory->ClearValue(InvestigateGoal);
-		return;
+		Memory->SetValueAsVector(HWGuardKeys::LastSeen, PlayerLocation);
+		Memory->SetValueAsObject(HWGuardKeys::Target, Player);
+		Memory->ClearValue(HWGuardKeys::InvestigateGoal);
+		NormalState = EHWGuardState::Chase;
+	}
+	else
+	{
+		const FVector LastSeen = Memory->GetValueAsVector(HWGuardKeys::LastSeen);
+		if (bWasChasing && FAISystem::IsValidLocation(LastSeen) && !FindSafeZone(World, LastSeen))
+		{
+			Memory->SetValueAsVector(HWGuardKeys::InvestigateGoal, LastSeen);
+		}
+		else if (Player && !bPlayerSafe && Player->bIsSprinting && Player->GetCharacterMovement()->IsMovingOnGround() &&
+			Player->GetVelocity().SizeSquared2D() > FMath::Square(100.f) &&
+			Offset.SizeSquared() <= FMath::Square(Guard->SprintHearingRadius) &&
+			!FAISystem::IsValidLocation(Memory->GetValueAsVector(HWGuardKeys::InvestigateGoal)))
+		{
+			Memory->SetValueAsVector(HWGuardKeys::InvestigateGoal, PlayerLocation);
+		}
+
+		const FVector Investigate = Memory->GetValueAsVector(HWGuardKeys::InvestigateGoal);
+		if (FAISystem::IsValidLocation(Investigate) && !FindSafeZone(World, Investigate))
+		{
+			NormalState = EHWGuardState::Investigate;
+		}
+		else
+		{
+			Memory->ClearValue(HWGuardKeys::InvestigateGoal);
+		}
+		Memory->ClearValue(HWGuardKeys::Target);
 	}
 
-	if (bWasChasing && FAISystem::IsValidLocation(Memory->GetValueAsVector(LastSeen)))
+	Memory->SetValueAsEnum(HWGuardKeys::State, static_cast<uint8>(bShouldFlee ? EHWGuardState::Flee : NormalState));
+	Memory->SetValueAsBool(HWGuardKeys::ShouldFlee, bShouldFlee);
+	if (!bShouldFlee)
 	{
-		Memory->SetValueAsVector(InvestigateGoal, Memory->GetValueAsVector(LastSeen));
+		Memory->ClearValue(HWGuardKeys::FleeGoal);
 	}
-	else if (Player && Player->bIsSprinting && Player->GetCharacterMovement()->IsMovingOnGround() &&
-		Player->GetVelocity().SizeSquared2D() > FMath::Square(100.f) &&
-		Offset.SizeSquared() <= FMath::Square(Guard->SprintHearingRadius) &&
-		!FAISystem::IsValidLocation(Memory->GetValueAsVector(InvestigateGoal)))
-	{
-		Memory->SetValueAsVector(InvestigateGoal, Player->GetActorLocation());
-	}
-
-	const EHWGuardState NextState = FAISystem::IsValidLocation(Memory->GetValueAsVector(InvestigateGoal))
-		? EHWGuardState::Investigate : EHWGuardState::Patrol;
-	Memory->SetValueAsEnum(State, static_cast<uint8>(NextState));
-	Memory->ClearValue(Target);
 }
+
+UHWGuardFleeGoalTask::UHWGuardFleeGoalTask()
+{
+	NodeName = TEXT("Find a safe retreat");
+}
+
+EBTNodeResult::Type UHWGuardFleeGoalTask::ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
+{
+	AAIController* Controller = OwnerComp.GetAIOwner();
+	UBlackboardComponent* Memory = OwnerComp.GetBlackboardComponent();
+	UNavigationSystemV1* Navigation = FNavigationSystem::GetCurrent<UNavigationSystemV1>(OwnerComp.GetWorld());
+	if (!Controller || !Controller->GetPawn() || !Memory || !Navigation)
+	{
+		return EBTNodeResult::Failed;
+	}
+
+	ANavigationData* NavData = Navigation->GetNavDataForProps(Controller->GetNavAgentPropertiesRef());
+	if (!NavData)
+	{
+		return EBTNodeResult::Failed;
+	}
+
+	UWorld& World = *OwnerComp.GetWorld();
+	const FVector Start = Controller->GetNavAgentLocation();
+	const AHWCampfire* StartZone = FindSafeZone(World, Controller->GetPawn()->GetActorLocation(), true);
+	const APlayerController* PlayerController = World.GetFirstPlayerController();
+	const AHWCharacter* Player = PlayerController ? Cast<AHWCharacter>(PlayerController->GetPawn()) : nullptr;
+	const bool bExposed = Player && Memory->GetValueAsBool(HWGuardKeys::TorchExposed);
+	if (!StartZone && !bExposed)
+	{
+		return EBTNodeResult::Failed;
+	}
+
+	const FVector Threat = StartZone ? StartZone->GetActorLocation() : Player->GetTorchLightLocation();
+	const FVector Away = (Start - Threat).GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
+	const auto NormalFilter = UNavigationQueryFilter::GetQueryFilter(*NavData, UHWGuardNavigationFilter::StaticClass());
+	const auto ExitFilter = UNavigationQueryFilter::GetQueryFilter(*NavData, UHWGuardExitFilter::StaticClass());
+	const auto& SearchFilter = StartZone ? ExitFilter : NormalFilter;
+	TArray<const AHWCampfire*> Campfires;
+	for (TActorIterator<AHWCampfire> Campfire(&World); Campfire; ++Campfire)
+	{
+		Campfires.Add(*Campfire);
+	}
+
+	double BestScore = -TNumericLimits<double>::Max();
+	FVector BestGoal = FAISystem::InvalidLocation;
+	for (const float Distance : { 300.f, 575.f, 900.f, 1200.f })
+	{
+		for (int32 Direction = 0; Direction < 12; ++Direction)
+		{
+			const FVector Candidate = Start + Away.RotateAngleAxis(Direction * 30.f, FVector::UpVector) * Distance;
+			FNavLocation Goal;
+			if (!Navigation->ProjectPointToNavigation(Candidate, Goal, FVector(140, 140, 250), NavData, NormalFilter) ||
+				FindSafeZone(World, Goal.Location, true) ||
+				FVector::DistSquared2D(Start, Goal.Location) < FMath::Square(100.f) ||
+				(!StartZone && FVector::DistSquared2D(Goal.Location, Threat) <= FVector::DistSquared2D(Start, Threat)))
+			{
+				continue;
+			}
+
+			FPathFindingQuery Query(Controller, *NavData, Start, Goal.Location, SearchFilter);
+			Query.SetAllowPartialPaths(false);
+			const FPathFindingResult Route = Navigation->FindPathSync(Query);
+			if (!Route.IsSuccessful() || !Route.Path.IsValid() || !IsEscapePathSafe(*Route.Path, Campfires))
+			{
+				continue;
+			}
+
+			const double Score = FVector::Dist2D(Goal.Location, Threat) - 0.55 * Route.Path->GetLength();
+			if (Score > BestScore)
+			{
+				BestScore = Score;
+				BestGoal = Goal.Location;
+			}
+		}
+	}
+
+	if (!FAISystem::IsValidLocation(BestGoal))
+	{
+		return EBTNodeResult::Failed;
+	}
+	Memory->SetValueAsVector(HWGuardKeys::FleeGoal, BestGoal);
+	return EBTNodeResult::Succeeded;
+}
+
 
 UHWGuardPatrolGoalTask::UHWGuardPatrolGoalTask()
 {
-	NodeName = TEXT("Choose reachable point around home");
+	NodeName = TEXT("Choose reachable point around HWGuardKeys::home");
 }
 
 EBTNodeResult::Type UHWGuardPatrolGoalTask::ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
@@ -89,7 +258,7 @@ EBTNodeResult::Type UHWGuardPatrolGoalTask::ExecuteTask(UBehaviorTreeComponent& 
 		return EBTNodeResult::Failed;
 	}
 
-	const FVector Origin = Memory->GetValueAsVector(Home);
+	const FVector Origin = Memory->GetValueAsVector(HWGuardKeys::Home);
 	FNavLocation NavOrigin;
 	FNavLocation Goal;
 	if (!Navigation->ProjectPointToNavigation(Origin, NavOrigin, FVector(150, 150, 250)) ||
@@ -99,7 +268,7 @@ EBTNodeResult::Type UHWGuardPatrolGoalTask::ExecuteTask(UBehaviorTreeComponent& 
 		return EBTNodeResult::Failed;
 	}
 
-	Memory->SetValueAsVector(PatrolGoal, Goal.Location);
+	Memory->SetValueAsVector(HWGuardKeys::PatrolGoal, Goal.Location);
 	return EBTNodeResult::Succeeded;
 }
 
@@ -112,10 +281,10 @@ void UHWGuardMoveTask::SetGoal(FName Key)
 {
 	BlackboardKey.SelectedKeyName = Key;
 	NodeName = FString::Printf(TEXT("Move To: %s"), *Key.ToString());
-	bObserveBlackboardValue = Key == Target;
-	bTrackMovingGoal = Key == Target;
-	bAllowPartialPath = Key != PatrolGoal;
-	AcceptableRadius = Key == Target ? 85.f : 45.f;
+	bObserveBlackboardValue = Key == HWGuardKeys::Target;
+	bTrackMovingGoal = Key == HWGuardKeys::Target;
+	bAllowPartialPath = Key != HWGuardKeys::PatrolGoal;
+	AcceptableRadius = Key == HWGuardKeys::Target ? 85.f : 45.f;
 }
 
 void UHWGuardMoveTask::OnTaskFinished(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory,
@@ -123,14 +292,14 @@ void UHWGuardMoveTask::OnTaskFinished(UBehaviorTreeComponent& OwnerComp, uint8* 
 {
 	Super::OnTaskFinished(OwnerComp, NodeMemory, TaskResult);
 	if ((TaskResult == EBTNodeResult::Succeeded || TaskResult == EBTNodeResult::Failed) &&
-		GetSelectedBlackboardKey() == InvestigateGoal)
+		GetSelectedBlackboardKey() == HWGuardKeys::InvestigateGoal)
 	{
 		UBlackboardComponent* Memory = OwnerComp.GetBlackboardComponent();
-		if (!Memory->GetValueAsObject(Target))
+		if (!Memory->GetValueAsObject(HWGuardKeys::Target))
 		{
-			Memory->SetValueAsEnum(State, static_cast<uint8>(EHWGuardState::Patrol));
+			Memory->SetValueAsEnum(HWGuardKeys::State, static_cast<uint8>(EHWGuardState::Patrol));
 		}
-		Memory->ClearValue(InvestigateGoal);
+		Memory->ClearValue(HWGuardKeys::InvestigateGoal);
 	}
 }
 
@@ -156,15 +325,15 @@ void UHWGuardHasGoal::SetGoal(FName Key)
 void InitializeHWGuardTree(UBehaviorTree& Tree, UBlackboardData& Blackboard)
 {
 	Tree.BlackboardAsset = &Blackboard;
-	for (const FName& Key : { Home, PatrolGoal, InvestigateGoal, LastSeen })
+	for (const FName& Key : { HWGuardKeys::Home, HWGuardKeys::PatrolGoal, HWGuardKeys::InvestigateGoal, HWGuardKeys::LastSeen })
 	{
 		Blackboard.UpdatePersistentKey<UBlackboardKeyType_Vector>(Key);
 	}
-	if (UBlackboardKeyType_Object* Key = Blackboard.UpdatePersistentKey<UBlackboardKeyType_Object>(Target))
+	if (UBlackboardKeyType_Object* Key = Blackboard.UpdatePersistentKey<UBlackboardKeyType_Object>(HWGuardKeys::Target))
 	{
 		Key->BaseClass = AHWCharacter::StaticClass();
 	}
-	if (UBlackboardKeyType_Enum* Key = Blackboard.UpdatePersistentKey<UBlackboardKeyType_Enum>(State))
+	if (UBlackboardKeyType_Enum* Key = Blackboard.UpdatePersistentKey<UBlackboardKeyType_Enum>(HWGuardKeys::State))
 	{
 		Key->EnumType = StaticEnum<EHWGuardState>();
 	}
@@ -174,13 +343,13 @@ void InitializeHWGuardTree(UBehaviorTree& Tree, UBlackboardData& Blackboard)
 	Tree.RootNode = Root;
 	Root->Services.Add(NewObject<UHWGuardSenseService>(&Tree));
 
-	for (const FName& Key : { Target, InvestigateGoal, PatrolGoal })
+	for (const FName& Key : { HWGuardKeys::Target, HWGuardKeys::InvestigateGoal, HWGuardKeys::PatrolGoal })
 	{
 		UBTComposite_Sequence* Branch = NewObject<UBTComposite_Sequence>(&Tree);
-		Branch->NodeName = Key == Target ? TEXT("Chase") : Key == InvestigateGoal ? TEXT("Investigate") : TEXT("Patrol");
+		Branch->NodeName = Key == HWGuardKeys::Target ? TEXT("Chase") : Key == HWGuardKeys::InvestigateGoal ? TEXT("Investigate") : TEXT("Patrol");
 		FBTCompositeChild& RootChild = Root->Children.AddDefaulted_GetRef();
 		RootChild.ChildComposite = Branch;
-		if (Key != PatrolGoal)
+		if (Key != HWGuardKeys::PatrolGoal)
 		{
 			UHWGuardHasGoal* Condition = NewObject<UHWGuardHasGoal>(&Tree);
 			Condition->SetGoal(Key);

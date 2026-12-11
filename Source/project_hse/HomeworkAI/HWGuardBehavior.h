@@ -11,13 +11,18 @@ enum class EHWGuardState : uint8
 {
 	Patrol,
 	Investigate,
-	Chase
+	Chase,
+	Flee
 };
 
 namespace HWGuardKeys
 {
 	inline const FName Home = TEXT("Home");
 	inline const FName PatrolGoal = TEXT("PatrolGoal");
+	inline const FName FleeGoal = TEXT("FleeGoal");
+	inline const FName TorchExposed = TEXT("TorchExposed");
+	inline const FName ShouldFlee = TEXT("ShouldFlee");
+	inline const FName FleeUntil = TEXT("FleeUntil");
 	inline const FName InvestigateGoal = TEXT("InvestigateGoal");
 	inline const FName LastSeen = TEXT("LastSeen");
 	inline const FName Target = TEXT("Target");
@@ -43,6 +48,18 @@ class UHWGuardPatrolGoalTask : public UBTTaskNode
 
 public:
 	UHWGuardPatrolGoalTask();
+
+protected:
+	virtual EBTNodeResult::Type ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory) override;
+};
+
+UCLASS()
+class UHWGuardFleeGoalTask : public UBTTaskNode
+{
+	GENERATED_BODY()
+
+public:
+	UHWGuardFleeGoalTask();
 
 protected:
 	virtual EBTNodeResult::Type ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory) override;
