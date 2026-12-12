@@ -5,3 +5,12 @@ Saved/
 .vs/
 *.sln
 *.suo
+# Local IDE and test caches
+*.VC.db
+*.VC.opendb
+*.user
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.tmp

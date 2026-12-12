@@ -75,6 +75,8 @@ public:
 	void SetGoal(FName Key);
 
 protected:
+	virtual UAITask_MoveTo* PrepareMoveTask(UBehaviorTreeComponent& OwnerComp, UAITask_MoveTo* ExistingTask,
+		FAIMoveRequest& MoveRequest) override;
 	virtual void OnTaskFinished(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory,
 		EBTNodeResult::Type TaskResult) override;
 };

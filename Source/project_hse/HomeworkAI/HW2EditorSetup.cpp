@@ -2,6 +2,7 @@
 
 #include "HWGuard.h"
 #include "HWGuardBehavior.h"
+#include "HWCampfire.h"
 
 #include "ActorFactories/ActorFactory.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -14,6 +15,7 @@
 #include "Elements/PCGStaticMeshSpawner.h"
 #include "Elements/PCGTransformPoints.h"
 #include "EngineUtils.h"
+#include "FileHelpers.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "MeshSelectors/PCGMeshSelectorWeighted.h"
 #include "NavMesh/NavMeshBoundsVolume.h"
@@ -41,14 +43,16 @@ namespace
 		return UPackage::SavePackage(Package, Asset, *File, Args);
 	}
 
-	UBehaviorTree* GetOrCreateTree()
+	UBehaviorTree* GetOrCreateTree(bool bUpgradeForHW3 = false)
 	{
 		constexpr EObjectFlags AssetFlags = RF_Public | RF_Standalone | RF_Transactional;
 		UBehaviorTree* Tree = nullptr;
 		if (FPackageName::DoesPackageExist(TreePath))
 		{
 			Tree = LoadObject<UBehaviorTree>(nullptr, TEXT("/Game/HW2/BT_HWGuard.BT_HWGuard"));
-			if (!Tree || Tree->RootNode)
+			if (!Tree || (Tree->RootNode && (!bUpgradeForHW3 ||
+				(Tree->BlackboardAsset && Tree->BlackboardAsset->GetKeyID(HWGuardKeys::FleeGoal) != FBlackboard::InvalidKey &&
+					Tree->RootNode->GetChildrenNum() == 4))))
 			{
 				return Tree;
 			}
@@ -208,6 +212,48 @@ namespace
 
 	FAutoConsoleCommand HW2SetupCommand(TEXT("HW2.Setup"), TEXT("Create homework assets and place actors in Lvl_ThirdPerson."),
 		FConsoleCommandDelegate::CreateStatic(&SetupHW2));
+
+	void SetupGhostAI()
+	{
+		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		if (!World || GEditor->PlayWorld || World->GetPackage()->GetName() != MapPath)
+		{
+			UE_LOG(Logproject_hse, Error, TEXT("HW3.SetupAI requires Lvl_ThirdPerson outside Play."));
+			return;
+		}
+
+		UBehaviorTree* Tree = GetOrCreateTree(true);
+		if (!Tree)
+		{
+			UE_LOG(Logproject_hse, Error, TEXT("HW3.SetupAI could not save the guard tree or Blackboard."));
+			return;
+		}
+
+		for (TActorIterator<AHWGuard> Guard(World); Guard; ++Guard)
+		{
+			if (Guard->BehaviorTree != Tree)
+			{
+				Guard->Modify();
+				Guard->BehaviorTree = Tree;
+				Guard->MarkPackageDirty();
+			}
+		}
+		for (TActorIterator<AHWCampfire> Campfire(World); Campfire; ++Campfire)
+		{
+			Campfire->Modify();
+			Campfire->RerunConstructionScripts();
+			Campfire->MarkPackageDirty();
+		}
+		if (!FEditorFileUtils::SaveLevel(World->PersistentLevel))
+		{
+			UE_LOG(Logproject_hse, Error, TEXT("HW3.SetupAI could not save Lvl_ThirdPerson."));
+			return;
+		}
+		UE_LOG(Logproject_hse, Display, TEXT("HW3.SetupAI saved the guard tree, Blackboard and campfire navigation."));
+	}
+
+	FAutoConsoleCommand HW3SetupAICommand(TEXT("HW3.SetupAI"), TEXT("Update the guard tree and safe zones in Lvl_ThirdPerson."),
+		FConsoleCommandDelegate::CreateStatic(&SetupGhostAI));
 }
 
 #endif

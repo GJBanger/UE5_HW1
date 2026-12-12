@@ -191,8 +191,8 @@ EBTNodeResult::Type UHWGuardFleeGoalTask::ExecuteTask(UBehaviorTreeComponent& Ow
 
 	const FVector Threat = StartZone ? StartZone->GetActorLocation() : Player->GetTorchLightLocation();
 	const FVector Away = (Start - Threat).GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
-	const auto NormalFilter = UNavigationQueryFilter::GetQueryFilter(*NavData, UHWGuardNavigationFilter::StaticClass());
-	const auto ExitFilter = UNavigationQueryFilter::GetQueryFilter(*NavData, UHWGuardExitFilter::StaticClass());
+	const auto NormalFilter = UNavigationQueryFilter::GetQueryFilter<UHWGuardNavigationFilter>(*NavData);
+	const auto ExitFilter = UNavigationQueryFilter::GetQueryFilter<UHWGuardExitFilter>(*NavData);
 	const auto& SearchFilter = StartZone ? ExitFilter : NormalFilter;
 	TArray<const AHWCampfire*> Campfires;
 	for (TActorIterator<AHWCampfire> Campfire(&World); Campfire; ++Campfire)
@@ -244,7 +244,7 @@ EBTNodeResult::Type UHWGuardFleeGoalTask::ExecuteTask(UBehaviorTreeComponent& Ow
 
 UHWGuardPatrolGoalTask::UHWGuardPatrolGoalTask()
 {
-	NodeName = TEXT("Choose reachable point around HWGuardKeys::home");
+	NodeName = TEXT("Choose reachable point around home");
 }
 
 EBTNodeResult::Type UHWGuardPatrolGoalTask::ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
@@ -252,7 +252,7 @@ EBTNodeResult::Type UHWGuardPatrolGoalTask::ExecuteTask(UBehaviorTreeComponent& 
 	AAIController* Controller = OwnerComp.GetAIOwner();
 	const AHWGuard* Guard = Controller ? Cast<AHWGuard>(Controller->GetPawn()) : nullptr;
 	UBlackboardComponent* Memory = OwnerComp.GetBlackboardComponent();
-	const UNavigationSystemV1* Navigation = FNavigationSystem::GetCurrent<UNavigationSystemV1>(OwnerComp.GetWorld());
+	UNavigationSystemV1* Navigation = FNavigationSystem::GetCurrent<UNavigationSystemV1>(OwnerComp.GetWorld());
 	if (!Guard || !Memory || !Navigation)
 	{
 		return EBTNodeResult::Failed;
@@ -261,8 +261,14 @@ EBTNodeResult::Type UHWGuardPatrolGoalTask::ExecuteTask(UBehaviorTreeComponent& 
 	const FVector Origin = Memory->GetValueAsVector(HWGuardKeys::Home);
 	FNavLocation NavOrigin;
 	FNavLocation Goal;
-	if (!Navigation->ProjectPointToNavigation(Origin, NavOrigin, FVector(150, 150, 250)) ||
-		!Navigation->GetRandomReachablePointInRadius(NavOrigin.Location, Guard->PatrolRadius, Goal) ||
+	ANavigationData* NavData = Navigation->GetNavDataForProps(Controller->GetNavAgentPropertiesRef());
+	if (!NavData)
+	{
+		return EBTNodeResult::Failed;
+	}
+	const auto Filter = UNavigationQueryFilter::GetQueryFilter<UHWGuardNavigationFilter>(*NavData);
+	if (!Navigation->ProjectPointToNavigation(Origin, NavOrigin, FVector(350, 350, 250), NavData, Filter) ||
+		!Navigation->GetRandomReachablePointInRadius(NavOrigin.Location, Guard->PatrolRadius, Goal, NavData, Filter) ||
 		FVector::DistSquared2D(Origin, Goal.Location) > FMath::Square(Guard->PatrolRadius))
 	{
 		return EBTNodeResult::Failed;
@@ -283,8 +289,25 @@ void UHWGuardMoveTask::SetGoal(FName Key)
 	NodeName = FString::Printf(TEXT("Move To: %s"), *Key.ToString());
 	bObserveBlackboardValue = Key == HWGuardKeys::Target;
 	bTrackMovingGoal = Key == HWGuardKeys::Target;
-	bAllowPartialPath = Key != HWGuardKeys::PatrolGoal;
-	AcceptableRadius = Key == HWGuardKeys::Target ? 85.f : 45.f;
+	bAllowPartialPath = false;
+	FilterClass = TSubclassOf<UNavigationQueryFilter>(UHWGuardNavigationFilter::StaticClass());
+	AcceptableRadius = Key == HWGuardKeys::Target ? 85.f : Key == HWGuardKeys::FleeGoal ? 15.f : 45.f;
+	if (Key == HWGuardKeys::FleeGoal)
+	{
+		bReachTestIncludesAgentRadius = false;
+	}
+}
+
+UAITask_MoveTo* UHWGuardMoveTask::PrepareMoveTask(UBehaviorTreeComponent& OwnerComp,
+	UAITask_MoveTo* ExistingTask, FAIMoveRequest& MoveRequest)
+{
+	const AAIController* Controller = OwnerComp.GetAIOwner();
+	if (GetSelectedBlackboardKey() == HWGuardKeys::FleeGoal && Controller && Controller->GetPawn() &&
+		FindSafeZone(*Controller->GetWorld(), Controller->GetPawn()->GetActorLocation(), true))
+	{
+		MoveRequest.SetNavigationFilter(UHWGuardExitFilter::StaticClass());
+	}
+	return Super::PrepareMoveTask(OwnerComp, ExistingTask, MoveRequest);
 }
 
 void UHWGuardMoveTask::OnTaskFinished(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory,
@@ -295,10 +318,6 @@ void UHWGuardMoveTask::OnTaskFinished(UBehaviorTreeComponent& OwnerComp, uint8* 
 		GetSelectedBlackboardKey() == HWGuardKeys::InvestigateGoal)
 	{
 		UBlackboardComponent* Memory = OwnerComp.GetBlackboardComponent();
-		if (!Memory->GetValueAsObject(HWGuardKeys::Target))
-		{
-			Memory->SetValueAsEnum(HWGuardKeys::State, static_cast<uint8>(EHWGuardState::Patrol));
-		}
 		Memory->ClearValue(HWGuardKeys::InvestigateGoal);
 	}
 }
@@ -325,7 +344,10 @@ void UHWGuardHasGoal::SetGoal(FName Key)
 void InitializeHWGuardTree(UBehaviorTree& Tree, UBlackboardData& Blackboard)
 {
 	Tree.BlackboardAsset = &Blackboard;
-	for (const FName& Key : { HWGuardKeys::Home, HWGuardKeys::PatrolGoal, HWGuardKeys::InvestigateGoal, HWGuardKeys::LastSeen })
+	Blackboard.UpdatePersistentKey<UBlackboardKeyType_Bool>(HWGuardKeys::TorchExposed);
+	Blackboard.UpdatePersistentKey<UBlackboardKeyType_Bool>(HWGuardKeys::ShouldFlee);
+	Blackboard.UpdatePersistentKey<UBlackboardKeyType_Float>(HWGuardKeys::FleeUntil);
+	for (const FName& Key : { HWGuardKeys::Home, HWGuardKeys::PatrolGoal, HWGuardKeys::InvestigateGoal, HWGuardKeys::LastSeen, HWGuardKeys::FleeGoal })
 	{
 		Blackboard.UpdatePersistentKey<UBlackboardKeyType_Vector>(Key);
 	}
@@ -342,6 +364,27 @@ void InitializeHWGuardTree(UBehaviorTree& Tree, UBlackboardData& Blackboard)
 	Root->NodeName = TEXT("Guard behavior");
 	Tree.RootNode = Root;
 	Root->Services.Add(NewObject<UHWGuardSenseService>(&Tree));
+
+	UBTComposite_Selector* Flee = NewObject<UBTComposite_Selector>(&Tree);
+	Flee->NodeName = TEXT("Flee");
+	FBTCompositeChild& FleeChild = Root->Children.AddDefaulted_GetRef();
+	FleeChild.ChildComposite = Flee;
+	UHWGuardHasGoal* ShouldFlee = NewObject<UHWGuardHasGoal>(&Tree);
+	ShouldFlee->SetGoal(HWGuardKeys::ShouldFlee);
+	FleeChild.Decorators.Add(ShouldFlee);
+
+	UBTComposite_Sequence* Retreat = NewObject<UBTComposite_Sequence>(&Tree);
+	Retreat->NodeName = TEXT("Retreat");
+	Flee->Children.AddDefaulted_GetRef().ChildComposite = Retreat;
+	Retreat->Children.AddDefaulted_GetRef().ChildTask = NewObject<UHWGuardFleeGoalTask>(&Tree);
+	UHWGuardMoveTask* RetreatMove = NewObject<UHWGuardMoveTask>(&Tree);
+	RetreatMove->SetGoal(HWGuardKeys::FleeGoal);
+	Retreat->Children.AddDefaulted_GetRef().ChildTask = RetreatMove;
+
+	UBTTask_Wait* Retry = NewObject<UBTTask_Wait>(&Tree);
+	Retry->WaitTime = 0.3f;
+	Retry->RandomDeviation = 0.f;
+	Flee->Children.AddDefaulted_GetRef().ChildTask = Retry;
 
 	for (const FName& Key : { HWGuardKeys::Target, HWGuardKeys::InvestigateGoal, HWGuardKeys::PatrolGoal })
 	{
